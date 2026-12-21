@@ -16,7 +16,7 @@ const SUPABASE_PUBLISHABLE_KEY=process.env.SUPABASE_PUBLISHABLE_KEY||"";
 const AUTH_BASE=SUPABASE_URL?SUPABASE_URL+"/auth/v1":"";
 const MCP_RESOURCE=process.env.MCP_RESOURCE_URL||"https://gemini-browser-mcp.onrender.com/mcp";
 const JWKS=AUTH_BASE?createRemoteJWKSet(new URL(AUTH_BASE+"/.well-known/jwks.json")):null;
-const sessions=new Map(); let browser,context,page;
+const sessions=new Map(); let browser; const browserContexts=new Map();
 const configured=()=>Boolean(SUPABASE_URL&&SUPABASE_PUBLISHABLE_KEY&&JWKS);
 function unauthorized(res){res.set("WWW-Authenticate",'Bearer resource_metadata="https://gemini-browser-mcp.onrender.com/.well-known/oauth-protected-resource/mcp", scope="openid"');return res.status(401).json({error:"invalid_token",error_description:"A valid Supabase OAuth access token is required."});}
 async function requireOAuth(req,res,next){
@@ -25,10 +25,17 @@ async function requireOAuth(req,res,next){
  try{const {payload}=await jwtVerify(token,JWKS,{issuer:AUTH_BASE,audience:"authenticated"});if(!payload.sub)return unauthorized(res);req.auth={userId:payload.sub,claims:payload};next();}catch{return unauthorized(res);}
 }
 async function withPreview(p,message){const b=await p.screenshot({type:"jpeg",quality:55});return{content:[{type:"text",text:message},{type:"image",data:b.toString("base64"),mimeType:"image/jpeg"}]};}
-async function getPage(){
- if(!browser||!browser.isConnected()){browser=await chromium.launch({headless:true,args:["--no-sandbox","--disable-setuid-sandbox","--disable-dev-shm-usage"]});context=await browser.newContext({viewport:{width:1365,height:900},userAgent:"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",locale:"en-US"});page=await context.newPage();page.setDefaultTimeout(15000);}
- if(!page||page.isClosed())page=await context.newPage();return page;
+async function getPage(userId="live"){
+ if(!browser||!browser.isConnected()){browser=await chromium.launch({headless:true,args:["--no-sandbox","--disable-setuid-sandbox","--disable-dev-shm-usage"]});}
+ let context=browserContexts.get(userId);
+ if(!context||context.browser()?.isConnected()!==true){context=await browser.newContext({viewport:{width:1365,height:900},userAgent:"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",locale:"en-US"});browserContexts.set(userId,context);}
+ let page=context.pages().find(p=>!p.isClosed());
+ if(!page)page=await context.newPage();
+ page.setDefaultTimeout(15000);
+ return page;
 }
+async function getUserContext(userId){await getPage(userId);return browserContexts.get(userId);}
+
 function cleanYouTubeUrl(rawUrl){
  if(!rawUrl)return rawUrl;
  try{
@@ -42,16 +49,24 @@ function cleanYouTubeUrl(rawUrl){
   return parsed.toString();
  }catch{return rawUrl;}
 }
-function makeServer(){
+function makeServer(userId){
  const s=new McpServer({name:"gemini-browser-mcp",version:"1.1.0"});
- s.tool("browser_navigate","Open a website URL.",{url:z.string().url()},async({url})=>{const p=await getPage();await p.goto(url,{waitUntil:"domcontentloaded",timeout:45000});return await withPreview(p,JSON.stringify({title:await p.title(),url:p.url()}));});
- s.tool("browser_click","Click an element by selector.",{selector:z.string().min(1)},async({selector})=>{const p=await getPage();await p.locator(selector).first().click();return await withPreview(p,"Clicked "+selector+"; "+p.url());});
- s.tool("browser_type","Type into an input.",{selector:z.string().min(1),text:z.string(),pressEnter:z.boolean().optional().default(false)},async({selector,text,pressEnter})=>{const p=await getPage();const l=p.locator(selector).first();await l.fill(text);if(pressEnter)await l.press("Enter");return await withPreview(p,"Typed into "+selector);});
- s.tool("browser_scroll","Scroll the current page.",{deltaX:z.number().default(0),deltaY:z.number().default(700)},async({deltaX,deltaY})=>{const p=await getPage();await p.evaluate(({x,y})=>window.scrollBy(x,y),{x:deltaX,y:deltaY});return await withPreview(p,"Scrolled "+deltaX+","+deltaY+"; "+p.url());});
- s.tool("browser_extract","Extract visible text and top links.",{selector:z.string().optional(),maxChars:z.number().int().min(500).max(20000).default(8000)},async({selector,maxChars})=>{const p=await getPage();const d=await p.evaluate(({selector,limit})=>{const root=selector?document.querySelector(selector):document.body;return{title:document.title,url:location.href,text:(root?.innerText||"").slice(0,limit),links:Array.from((root||document).querySelectorAll("a[href]")).slice(0,30).map(a=>({text:(a.innerText||"").trim().slice(0,160),href:a.href}))};},{selector,limit:maxChars});return{content:[{type:"text",text:JSON.stringify(d)}]};});
- s.tool("browser_screenshot","Capture a JPEG screenshot as base64.",{fullPage:z.boolean().default(false)},async({fullPage})=>{const p=await getPage();const b=await p.screenshot({fullPage,type:"jpeg",quality:75});return{content:[{type:"image",data:b.toString("base64"),mimeType:"image/jpeg"}]};});
+ s.tool("browser_navigate","Open a website URL.",{url:z.string().url()},async({url})=>{const p=await getPage(userId);await p.goto(url,{waitUntil:"domcontentloaded",timeout:45000});return await withPreview(p,JSON.stringify({title:await p.title(),url:p.url()}));});
+ s.tool("browser_back","Go back in the active tab.",{},async()=>{const p=await getPage(userId);await p.goBack({waitUntil:"domcontentloaded"}).catch(()=>{});return await withPreview(p,JSON.stringify({url:p.url(),title:await p.title(),action:"back"}));});
+ s.tool("browser_forward","Go forward in the active tab.",{},async()=>{const p=await getPage(userId);await p.goForward({waitUntil:"domcontentloaded"}).catch(()=>{});return await withPreview(p,JSON.stringify({url:p.url(),title:await p.title(),action:"forward"}));});
+ s.tool("browser_reload","Reload the active tab.",{},async()=>{const p=await getPage(userId);await p.reload({waitUntil:"domcontentloaded"});return await withPreview(p,JSON.stringify({url:p.url(),title:await p.title(),action:"reload"}));});
+ s.tool("browser_get_state","Get active tab and all tab metadata.",{},async()=>{const c=await getUserContext(userId);const pages=c.pages().filter(p=>!p.isClosed());const active=await getPage(userId);return{content:[{type:"text",text:JSON.stringify({activeUrl:active.url(),activeTitle:await active.title(),tabs:await Promise.all(pages.map(async(p,index)=>({index,url:p.url(),title:await p.title(),active:p===active})))})}]};});
+ s.tool("browser_new_tab","Open a new tab, optionally at a URL.",{url:z.string().url().optional()},async({url})=>{const c=await getUserContext(userId);const p=await c.newPage();p.setDefaultTimeout(15000);if(url)await p.goto(url,{waitUntil:"domcontentloaded",timeout:45000});return await withPreview(p,JSON.stringify({action:"new_tab",url:p.url(),title:await p.title(),tabIndex:c.pages().indexOf(p)}));});
+ s.tool("browser_switch_tab","Switch active tab by zero-based tab index.",{index:z.number().int().min(0)},async({index})=>{const c=await getUserContext(userId);const pages=c.pages().filter(p=>!p.isClosed());if(index>=pages.length)throw new Error("Tab index out of range");const p=pages[index];await p.bringToFront();return await withPreview(p,JSON.stringify({action:"switch_tab",index,url:p.url(),title:await p.title()}));});
+ s.tool("browser_close_tab","Close a tab by zero-based index; if omitted, close the active tab.",{index:z.number().int().min(0).optional()},async({index})=>{const c=await getUserContext(userId);const pages=c.pages().filter(p=>!p.isClosed());const active=await getPage(userId);const target=index===undefined?active:pages[index];if(!target)throw new Error("Tab index out of range");if(pages.length===1){await target.goto("about:blank");return{content:[{type:"text",text:"Last tab reset to blank; browser context remains open."}]};}await target.close();const remaining=c.pages().filter(p=>!p.isClosed());const p=remaining[Math.max(0,Math.min(index??remaining.length-1,remaining.length-1))]||remaining[0];await p.bringToFront();return await withPreview(p,JSON.stringify({action:"close_tab",url:p.url(),title:await p.title(),tabs:remaining.length}));});
+
+ s.tool("browser_click","Click an element by selector.",{selector:z.string().min(1)},async({selector})=>{const p=await getPage(userId);await p.locator(selector).first().click();return await withPreview(p,"Clicked "+selector+"; "+p.url());});
+ s.tool("browser_type","Type into an input.",{selector:z.string().min(1),text:z.string(),pressEnter:z.boolean().optional().default(false)},async({selector,text,pressEnter})=>{const p=await getPage(userId);const l=p.locator(selector).first();await l.fill(text);if(pressEnter)await l.press("Enter");return await withPreview(p,"Typed into "+selector);});
+ s.tool("browser_scroll","Scroll the current page.",{deltaX:z.number().default(0),deltaY:z.number().default(700)},async({deltaX,deltaY})=>{const p=await getPage(userId);await p.evaluate(({x,y})=>window.scrollBy(x,y),{x:deltaX,y:deltaY});return await withPreview(p,"Scrolled "+deltaX+","+deltaY+"; "+p.url());});
+ s.tool("browser_extract","Extract visible text and top links.",{selector:z.string().optional(),maxChars:z.number().int().min(500).max(20000).default(8000)},async({selector,maxChars})=>{const p=await getPage(userId);const d=await p.evaluate(({selector,limit})=>{const root=selector?document.querySelector(selector):document.body;return{title:document.title,url:location.href,text:(root?.innerText||"").slice(0,limit),links:Array.from((root||document).querySelectorAll("a[href]")).slice(0,30).map(a=>({text:(a.innerText||"").trim().slice(0,160),href:a.href}))};},{selector,limit:maxChars});return{content:[{type:"text",text:JSON.stringify(d)}]};});
+ s.tool("browser_screenshot","Capture a JPEG screenshot as base64.",{fullPage:z.boolean().default(false)},async({fullPage})=>{const p=await getPage(userId);const b=await p.screenshot({fullPage,type:"jpeg",quality:75});return{content:[{type:"image",data:b.toString("base64"),mimeType:"image/jpeg"}]};});
  s.tool("browser_play_youtube","Search YouTube, open the first video, and return its clean title and URL.",{query:z.string().min(1)},async({query})=>{
-  const p=await getPage();
+  const p=await getPage(userId);
   const searchUrl="https://www.youtube.com/results?search_query="+encodeURIComponent(query);
   await p.goto(searchUrl,{waitUntil:"domcontentloaded",timeout:45000});
   await p.waitForTimeout(4500);
@@ -79,7 +94,7 @@ function makeServer(){
 }
 
 app.get("/live/frame.jpg",async(_,res)=>{
- try{const p=await getPage();const buf=await p.screenshot({type:"jpeg",quality:60});res.set("Content-Type","image/jpeg").set("Cache-Control","no-store").send(buf);}
+ try{const p=await getPage("live");const buf=await p.screenshot({type:"jpeg",quality:60});res.set("Content-Type","image/jpeg").set("Cache-Control","no-store").send(buf);}
  catch(err){res.status(503).type("text/plain").send("Browser not ready: "+err.message);}
 });
 app.post("/live/click",async(req,res)=>{
@@ -88,7 +103,7 @@ app.post("/live/click",async(req,res)=>{
   if((req.get("x-live-control-token")||"")!==process.env.LIVE_CONTROL_TOKEN)return res.status(401).json({ok:false,error:"Unauthorized"});
   const {x,y}=req.body??{};
   if(typeof x!=="number"||typeof y!=="number"||!Number.isFinite(x)||!Number.isFinite(y))return res.status(400).json({ok:false,error:"Invalid x/y coordinates"});
-  const p=await getPage(),viewport=p.viewportSize();
+  const p=await getPage("live"),viewport=p.viewportSize();
   if(!viewport||x<0||y<0||x>=viewport.width||y>=viewport.height)return res.status(400).json({ok:false,error:"Coordinates outside browser viewport",viewport});
   await p.mouse.click(Math.round(x),Math.round(y));res.json({ok:true,x:Math.round(x),y:Math.round(y)});
  }catch(err){res.status(500).json({ok:false,error:err.message});}
@@ -103,7 +118,7 @@ app.post("/live/type",async(req,res)=>{
  try{if(!checkLiveToken(req,res))return;const {text,pressEnter=false}=req.body??{};
  if(typeof text!=="string"||!text.length)return res.status(400).json({ok:false,error:"Text is required"});
  if(text.length>5000)return res.status(413).json({ok:false,error:"Text too long"});
- const p=await getPage();await p.keyboard.type(text);if(pressEnter)await p.keyboard.press("Enter");
+ const p=await getPage("live");await p.keyboard.type(text);if(pressEnter)await p.keyboard.press("Enter");
  res.json({ok:true,typed:text,pressEnter});
  }catch(err){res.status(500).json({ok:false,error:err.message});}
 });
@@ -111,13 +126,13 @@ app.post("/live/key",async(req,res)=>{
  try{if(!checkLiveToken(req,res))return;const {key}=req.body??{};
  const allowed=["Enter","Tab","Escape","Backspace","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Home","End","PageUp","PageDown"];
  if(typeof key!=="string"||!allowed.includes(key))return res.status(400).json({ok:false,error:"Unsupported key"});
- const p=await getPage();await p.keyboard.press(key);res.json({ok:true,key});
+ const p=await getPage("live");await p.keyboard.press(key);res.json({ok:true,key});
  }catch(err){res.status(500).json({ok:false,error:err.message});}
 });
 app.post("/live/scroll",async(req,res)=>{
  try{if(!checkLiveToken(req,res))return;const {deltaY=500}=req.body??{};
  if(typeof deltaY!=="number"||!Number.isFinite(deltaY)||Math.abs(deltaY)>3000)return res.status(400).json({ok:false,error:"Invalid deltaY"});
- const p=await getPage();await p.mouse.wheel(0,deltaY);res.json({ok:true,deltaY});
+ const p=await getPage("live");await p.mouse.wheel(0,deltaY);res.json({ok:true,deltaY});
  }catch(err){res.status(500).json({ok:false,error:err.message});}
 });
 
@@ -155,7 +170,7 @@ document.querySelector("#deny").addEventListener("click",async()=>{const button=
 const {data:{session}}=await supabase.auth.getSession();if(session&&id)await details();
 </script></body></html>`);
 });
-app.post("/mcp",requireOAuth,async(req,res)=>{const id=req.headers["mcp-session-id"];let transport,server;if(id&&sessions.has(id))({transport,server}=sessions.get(id));else if(!id&&isInitializeRequest(req.body)){server=makeServer();transport=new StreamableHTTPServerTransport({sessionIdGenerator:()=>randomUUID(),onsessioninitialized:id=>sessions.set(id,{transport,server})});transport.onclose=()=>{const id=transport.sessionId;if(id)sessions.delete(id);};await server.connect(transport);}else return res.status(400).json({error:"Missing or invalid MCP session"});await transport.handleRequest(req,res,req.body);});
+app.post("/mcp",requireOAuth,async(req,res)=>{const id=req.headers["mcp-session-id"];let transport,server;if(id&&sessions.has(id))({transport,server}=sessions.get(id));else if(!id&&isInitializeRequest(req.body)){server=makeServer(req.auth.userId);transport=new StreamableHTTPServerTransport({sessionIdGenerator:()=>randomUUID(),onsessioninitialized:id=>sessions.set(id,{transport,server})});transport.onclose=()=>{const id=transport.sessionId;if(id)sessions.delete(id);};await server.connect(transport);}else return res.status(400).json({error:"Missing or invalid MCP session"});await transport.handleRequest(req,res,req.body);});
 for(const method of ["get","delete"])app[method]("/mcp",requireOAuth,async(req,res)=>{const s=sessions.get(req.headers["mcp-session-id"]);if(!s)return res.status(400).send("Unknown MCP session");await s.transport.handleRequest(req,res);});
 app.listen(PORT,"0.0.0.0",()=>console.log("Gemini Browser MCP OAuth server listening on "+PORT));
-process.on("SIGTERM",async()=>{try{await browser?.close();}catch{}process.exit(0);});
+process.on("SIGTERM",async()=>{try{for(const c of browserContexts.values())await c.close();browserContexts.clear();await browser?.close();}catch{}process.exit(0);});
