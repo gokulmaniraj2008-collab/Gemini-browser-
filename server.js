@@ -2,152 +2,62 @@ import express from "express";
 import cors from "cors";
 import { chromium } from "playwright";
 import { randomUUID } from "node:crypto";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
-const app = express();
-app.use(express.json({ limit: "2mb" }));
-app.use(cors({ origin: process.env.CORS_ORIGIN?.split(",") ?? "*", exposedHeaders: ["Mcp-Session-Id"] }));
-
-const PORT = Number(process.env.PORT || 3000);
-const AUTH_TOKEN = process.env.MCP_AUTH_TOKEN;
-const sessions = new Map();
-let browser;
-let context;
-let page;
-
-function authorized(req, res, next) {
-  if (!AUTH_TOKEN) return res.status(503).json({ error: "MCP_AUTH_TOKEN is not configured" });
-  const header = req.headers.authorization || "";
-  if (header !== `Bearer ${AUTH_TOKEN}`) return res.status(401).json({ error: "Unauthorized" });
-  next();
+const app=express(); app.set("trust proxy",1); app.use(express.json({limit:"2mb"}));
+app.use(cors({origin:process.env.CORS_ORIGIN?.split(",")??"*",exposedHeaders:["Mcp-Session-Id","WWW-Authenticate"]}));
+const PORT=Number(process.env.PORT||3000);
+const SUPABASE_URL=(process.env.SUPABASE_URL||"").replace(/\\/$/,"");
+const SUPABASE_PUBLISHABLE_KEY=process.env.SUPABASE_PUBLISHABLE_KEY||"";
+const AUTH_BASE=SUPABASE_URL?SUPABASE_URL+"/auth/v1":"";
+const MCP_RESOURCE=process.env.MCP_RESOURCE_URL||"https://gemini-browser-mcp.onrender.com/mcp";
+const JWKS=AUTH_BASE?createRemoteJWKSet(new URL(AUTH_BASE+"/.well-known/jwks.json")):null;
+const sessions=new Map(); let browser,context,page;
+const configured=()=>Boolean(SUPABASE_URL&&SUPABASE_PUBLISHABLE_KEY&&JWKS);
+function unauthorized(res){res.set("WWW-Authenticate",'Bearer resource_metadata="https://gemini-browser-mcp.onrender.com/.well-known/oauth-protected-resource/mcp", scope="openid"');return res.status(401).json({error:"invalid_token",error_description:"A valid Supabase OAuth access token is required."});}
+async function requireOAuth(req,res,next){
+ if(!configured())return res.status(503).json({error:"Set SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY"});
+ const token=/^Bearer\\s+(.+)$/i.exec(req.headers.authorization||"")?.[1]; if(!token)return unauthorized(res);
+ try{const {payload}=await jwtVerify(token,JWKS,{issuer:AUTH_BASE,audience:"authenticated"});if(!payload.sub)return unauthorized(res);req.auth={userId:payload.sub,claims:payload};next();}catch{return unauthorized(res);}
 }
-
-async function getPage() {
-  if (!browser || !browser.isConnected()) {
-    browser = await chromium.launch({ headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
-    context = await browser.newContext({ viewport: { width: 1365, height: 900 } });
-    page = await context.newPage();
-    page.setDefaultTimeout(15000);
-  }
-  if (!page || page.isClosed()) page = await context.newPage();
-  return page;
+async function getPage(){
+ if(!browser||!browser.isConnected()){browser=await chromium.launch({headless:true,args:["--no-sandbox","--disable-setuid-sandbox","--disable-dev-shm-usage"]});context=await browser.newContext({viewport:{width:1365,height:900}});page=await context.newPage();page.setDefaultTimeout(15000);}
+ if(!page||page.isClosed())page=await context.newPage();return page;
 }
-
-function makeServer() {
-  const server = new McpServer({ name: "gemini-browser-mcp", version: "1.0.0" });
-
-  server.tool("browser_navigate", "Open a website URL in the browser.", {
-    url: z.string().url()
-  }, async ({ url }) => {
-    const p = await getPage();
-    await p.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
-    return { content: [{ type: "text", text: JSON.stringify({ title: await p.title(), url: p.url() }) }] };
-  });
-
-  server.tool("browser_click", "Click an element using a CSS selector or accessible text.", {
-    selector: z.string().min(1)
-  }, async ({ selector }) => {
-    const p = await getPage();
-    const byText = selector.startsWith("text=") || selector.startsWith("role=");
-    await p.locator(selector).first().click();
-    return { content: [{ type: "text", text: `Clicked: ${selector}; current URL: ${p.url()}` }] };
-  });
-
-  server.tool("browser_type", "Type text into an input selected by CSS selector.", {
-    selector: z.string().min(1),
-    text: z.string()
-  }, async ({ selector, text }) => {
-    const p = await getPage();
-    await p.locator(selector).first().fill(text);
-    return { content: [{ type: "text", text: `Entered text into ${selector}` }] };
-  });
-
-  server.tool("browser_scroll", "Scroll the current page vertically.", {
-    direction: z.enum(["up", "down"]).default("down"),
-    amount: z.number().int().min(100).max(3000).default(700)
-  }, async ({ direction, amount }) => {
-    const p = await getPage();
-    await p.evaluate(({ direction, amount }) => window.scrollBy(0, direction === "down" ? amount : -amount), { direction, amount });
-    return { content: [{ type: "text", text: `Scrolled ${direction} by ${amount}px` }] };
-  });
-
-  server.tool("browser_extract", "Extract readable text and links from the current page.", {
-    maxChars: z.number().int().min(500).max(20000).default(8000)
-  }, async ({ maxChars }) => {
-    const p = await getPage();
-    const data = await p.evaluate((limit) => ({
-      title: document.title,
-      url: location.href,
-      text: (document.body?.innerText || "").slice(0, limit),
-      links: Array.from(document.querySelectorAll("a[href]")).slice(0, 50).map(a => ({ text: (a.innerText || "").trim().slice(0, 160), href: a.href }))
-    }), maxChars);
-    return { content: [{ type: "text", text: JSON.stringify(data) }] };
-  });
-
-  server.tool("browser_screenshot", "Capture a screenshot of the current browser page.", {
-    fullPage: z.boolean().default(false)
-  }, async ({ fullPage }) => {
-    const p = await getPage();
-    const shot = await p.screenshot({ fullPage, type: "png" });
-    return { content: [{ type: "image", data: shot.toString("base64"), mimeType: "image/png" }] };
-  });
-
-  server.tool("browser_play_youtube", "Open YouTube search results for a requested video. Playback may require user interaction.", {
-    query: z.string().min(1)
-  }, async ({ query }) => {
-    const p = await getPage();
-    await p.goto(`https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`, { waitUntil: "domcontentloaded", timeout: 45000 });
-    return { content: [{ type: "text", text: `Opened YouTube search for: ${query}; URL: ${p.url()}` }] };
-  });
-
-  return server;
+function makeServer(){
+ const s=new McpServer({name:"gemini-browser-mcp",version:"1.1.0"});
+ s.tool("browser_navigate","Open a website URL.",{url:z.string().url()},async({url})=>{const p=await getPage();await p.goto(url,{waitUntil:"domcontentloaded",timeout:45000});return{content:[{type:"text",text:JSON.stringify({title:await p.title(),url:p.url()})}]};});
+ s.tool("browser_click","Click an element by selector.",{selector:z.string().min(1)},async({selector})=>{const p=await getPage();await p.locator(selector).first().click();return{content:[{type:"text",text:"Clicked "+selector+"; "+p.url()}]};});
+ s.tool("browser_type","Type into an input.",{selector:z.string().min(1),text:z.string(),pressEnter:z.boolean().optional().default(false)},async({selector,text,pressEnter})=>{const p=await getPage();const l=p.locator(selector).first();await l.fill(text);if(pressEnter)await l.press("Enter");return{content:[{type:"text",text:"Typed into "+selector}]};});
+ s.tool("browser_scroll","Scroll the current page.",{deltaX:z.number().default(0),deltaY:z.number().default(700)},async({deltaX,deltaY})=>{const p=await getPage();await p.evaluate(({x,y})=>window.scrollBy(x,y),{x:deltaX,y:deltaY});return{content:[{type:"text",text:"Scrolled "+deltaX+","+deltaY}]};});
+ s.tool("browser_extract","Extract visible text and top links.",{selector:z.string().optional(),maxChars:z.number().int().min(500).max(20000).default(8000)},async({selector,maxChars})=>{const p=await getPage();const d=await p.evaluate(({selector,limit})=>{const root=selector?document.querySelector(selector):document.body;return{title:document.title,url:location.href,text:(root?.innerText||"").slice(0,limit),links:Array.from((root||document).querySelectorAll("a[href]")).slice(0,30).map(a=>({text:(a.innerText||"").trim().slice(0,160),href:a.href}))};},{selector,limit:maxChars});return{content:[{type:"text",text:JSON.stringify(d)}]};});
+ s.tool("browser_screenshot","Capture a JPEG screenshot as base64.",{fullPage:z.boolean().default(false)},async({fullPage})=>{const p=await getPage();const b=await p.screenshot({fullPage,type:"jpeg",quality:75});return{content:[{type:"text",text:b.toString("base64")}]};});
+ s.tool("browser_play_youtube","Search YouTube and open the first video.",{query:z.string().min(1)},async({query})=>{const p=await getPage();await p.goto("https://www.youtube.com/results?search_query="+encodeURIComponent(query),{waitUntil:"domcontentloaded",timeout:45000});const l=p.locator("ytd-video-renderer a#video-title").first();await l.waitFor({state:"visible",timeout:20000});const title=(await l.getAttribute("title"))||(await l.innerText());await l.click();await p.waitForURL(/youtube\\.com\\/watch/,{timeout:15000}).catch(()=>{});return{content:[{type:"text",text:JSON.stringify({title,url:p.url()})}]};});
+ return s;
 }
-
-app.get("/health", (_req, res) => res.json({ status: "ok", service: "gemini-browser-mcp" }));
-
-app.post("/mcp", authorized, async (req, res) => {
-  const sessionId = req.headers["mcp-session-id"];
-  let transport;
-  let server;
-  if (sessionId && sessions.has(sessionId)) {
-    ({ transport, server } = sessions.get(sessionId));
-  } else if (!sessionId && isInitializeRequest(req.body)) {
-    server = makeServer();
-    transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: () => randomUUID(),
-      onsessioninitialized: (id) => sessions.set(id, { transport, server })
-    });
-    transport.onclose = () => {
-      const id = transport.sessionId;
-      if (id) sessions.delete(id);
-    };
-    await server.connect(transport);
-  } else {
-    return res.status(400).json({ error: "Bad Request: missing or invalid MCP session" });
-  }
-  await transport.handleRequest(req, res, req.body);
+app.get("/health",(_,res)=>res.status(200).type("text/plain").send("ok"));
+function metadata(res){if(!configured())return res.status(503).json({error:"OAuth not configured"});return res.json({resource:MCP_RESOURCE,authorization_servers:[AUTH_BASE],bearer_methods_supported:["header"],scopes_supported:["openid","email","profile"]});}
+app.get("/.well-known/oauth-protected-resource",(_,res)=>metadata(res));
+app.get("/.well-known/oauth-protected-resource/mcp",(_,res)=>metadata(res));
+app.get("/oauth/consent",(_,res)=>{
+ if(!configured())return res.status(503).send("OAuth not configured");
+ res.type("html").send(\`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Gemini Browser authorization</title><style>body{font:16px system-ui;background:#f4f6fa;display:grid;place-items:center;min-height:100vh;margin:0}.card{background:white;padding:28px;border-radius:16px;max-width:440px;width:calc(100% - 48px);box-shadow:0 8px 32px #0001}input,button{box-sizing:border-box;width:100%;padding:12px;margin:8px 0;border:1px solid #ccd2dc;border-radius:8px}button{background:#202a44;color:white;cursor:pointer}.deny{background:#eee;color:#222}</style></head><body><main class="card"><h2>Authorize Gemini Browser MCP</h2><p>Sign in, review the requesting app and approve access.</p><form id="login"><input id="email" type="email" placeholder="Email" required><input id="password" type="password" placeholder="Password" required><button>Sign in</button></form><section id="approval" hidden><p id="details"></p><button id="approve">Approve access</button><button class="deny" id="deny">Deny</button></section><p id="status"></p></main><script type="module">
+import {createClient} from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm";
+const supabase=createClient(\${JSON.stringify(SUPABASE_URL)},\${JSON.stringify(SUPABASE_PUBLISHABLE_KEY)});
+const id=new URL(location.href).searchParams.get("authorization_id"),status=document.querySelector("#status"),login=document.querySelector("#login"),approval=document.querySelector("#approval");
+if(!id)status.textContent="Missing authorization_id.";
+async function details(){const {data,error}=await supabase.auth.oauth.getAuthorizationDetails(id);if(error){status.textContent=error.message;return;}document.querySelector("#details").textContent="Application: "+(data.client?.name||data.client_name||"Connected application")+" · Scopes: "+(data.scope||"not specified");login.hidden=true;approval.hidden=false;}
+login.addEventListener("submit",async e=>{e.preventDefault();status.textContent="Signing in…";const {error}=await supabase.auth.signInWithPassword({email:document.querySelector("#email").value,password:document.querySelector("#password").value});if(error){status.textContent=error.message;return;}await details();});
+document.querySelector("#approve").addEventListener("click",async()=>{const {data,error}=await supabase.auth.oauth.approveAuthorization(id);if(error){status.textContent=error.message;return;}location.assign(data.redirect_url);});
+document.querySelector("#deny").addEventListener("click",async()=>{const {data,error}=await supabase.auth.oauth.denyAuthorization(id);if(error){status.textContent=error.message;return;}location.assign(data.redirect_url);});
+const {data:{session}}=await supabase.auth.getSession();if(session&&id)await details();
+</script></body></html>\`);
 });
-
-app.get("/mcp", authorized, async (req, res) => {
-  const id = req.headers["mcp-session-id"];
-  const session = sessions.get(id);
-  if (!session) return res.status(400).send("Unknown MCP session");
-  await session.transport.handleRequest(req, res);
-});
-
-app.delete("/mcp", authorized, async (req, res) => {
-  const id = req.headers["mcp-session-id"];
-  const session = sessions.get(id);
-  if (!session) return res.status(400).send("Unknown MCP session");
-  await session.transport.handleRequest(req, res);
-});
-
-app.listen(PORT, "0.0.0.0", () => console.log(`Gemini Browser MCP listening on ${PORT}`));
-
-process.on("SIGTERM", async () => {
-  try { await browser?.close(); } catch {}
-  process.exit(0);
-});
+app.post("/mcp",requireOAuth,async(req,res)=>{const id=req.headers["mcp-session-id"];let transport,server;if(id&&sessions.has(id))({transport,server}=sessions.get(id));else if(!id&&isInitializeRequest(req.body)){server=makeServer();transport=new StreamableHTTPServerTransport({sessionIdGenerator:()=>randomUUID(),onsessioninitialized:id=>sessions.set(id,{transport,server})});transport.onclose=()=>{const id=transport.sessionId;if(id)sessions.delete(id);};await server.connect(transport);}else return res.status(400).json({error:"Missing or invalid MCP session"});await transport.handleRequest(req,res,req.body);});
+for(const method of ["get","delete"])app[method]("/mcp",requireOAuth,async(req,res)=>{const s=sessions.get(req.headers["mcp-session-id"]);if(!s)return res.status(400).send("Unknown MCP session");await s.transport.handleRequest(req,res);});
+app.listen(PORT,"0.0.0.0",()=>console.log("Gemini Browser MCP OAuth server listening on "+PORT));
+process.on("SIGTERM",async()=>{try{await browser?.close();}catch{}process.exit(0);});
