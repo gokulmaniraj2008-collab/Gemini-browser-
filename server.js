@@ -11,7 +11,7 @@ import { z } from "zod";
 const app=express(); app.set("trust proxy",1); app.use(express.json({limit:"2mb"}));
 app.use(cors({origin:process.env.CORS_ORIGIN?.split(",")??"*",exposedHeaders:["Mcp-Session-Id","WWW-Authenticate"]}));
 const PORT=Number(process.env.PORT||3000);
-const SUPABASE_URL=(process.env.SUPABASE_URL||"").replace(/\\/$/,"");
+const SUPABASE_URL=(process.env.SUPABASE_URL||"").replace(/\/$/,"");
 const SUPABASE_PUBLISHABLE_KEY=process.env.SUPABASE_PUBLISHABLE_KEY||"";
 const AUTH_BASE=SUPABASE_URL?SUPABASE_URL+"/auth/v1":"";
 const MCP_RESOURCE=process.env.MCP_RESOURCE_URL||"https://gemini-browser-mcp.onrender.com/mcp";
@@ -21,7 +21,7 @@ const configured=()=>Boolean(SUPABASE_URL&&SUPABASE_PUBLISHABLE_KEY&&JWKS);
 function unauthorized(res){res.set("WWW-Authenticate",'Bearer resource_metadata="https://gemini-browser-mcp.onrender.com/.well-known/oauth-protected-resource/mcp", scope="openid"');return res.status(401).json({error:"invalid_token",error_description:"A valid Supabase OAuth access token is required."});}
 async function requireOAuth(req,res,next){
  if(!configured())return res.status(503).json({error:"Set SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY"});
- const token=/^Bearer\\s+(.+)$/i.exec(req.headers.authorization||"")?.[1]; if(!token)return unauthorized(res);
+ const token=/^Bearer\s+(.+)$/i.exec(req.headers.authorization||"")?.[1]; if(!token)return unauthorized(res);
  try{const {payload}=await jwtVerify(token,JWKS,{issuer:AUTH_BASE,audience:"authenticated"});if(!payload.sub)return unauthorized(res);req.auth={userId:payload.sub,claims:payload};next();}catch{return unauthorized(res);}
 }
 async function getPage(){
@@ -36,7 +36,7 @@ function makeServer(){
  s.tool("browser_scroll","Scroll the current page.",{deltaX:z.number().default(0),deltaY:z.number().default(700)},async({deltaX,deltaY})=>{const p=await getPage();await p.evaluate(({x,y})=>window.scrollBy(x,y),{x:deltaX,y:deltaY});return{content:[{type:"text",text:"Scrolled "+deltaX+","+deltaY}]};});
  s.tool("browser_extract","Extract visible text and top links.",{selector:z.string().optional(),maxChars:z.number().int().min(500).max(20000).default(8000)},async({selector,maxChars})=>{const p=await getPage();const d=await p.evaluate(({selector,limit})=>{const root=selector?document.querySelector(selector):document.body;return{title:document.title,url:location.href,text:(root?.innerText||"").slice(0,limit),links:Array.from((root||document).querySelectorAll("a[href]")).slice(0,30).map(a=>({text:(a.innerText||"").trim().slice(0,160),href:a.href}))};},{selector,limit:maxChars});return{content:[{type:"text",text:JSON.stringify(d)}]};});
  s.tool("browser_screenshot","Capture a JPEG screenshot as base64.",{fullPage:z.boolean().default(false)},async({fullPage})=>{const p=await getPage();const b=await p.screenshot({fullPage,type:"jpeg",quality:75});return{content:[{type:"text",text:b.toString("base64")}]};});
- s.tool("browser_play_youtube","Search YouTube and open the first video.",{query:z.string().min(1)},async({query})=>{const p=await getPage();await p.goto("https://www.youtube.com/results?search_query="+encodeURIComponent(query),{waitUntil:"domcontentloaded",timeout:45000});const l=p.locator("ytd-video-renderer a#video-title").first();await l.waitFor({state:"visible",timeout:20000});const title=(await l.getAttribute("title"))||(await l.innerText());await l.click();await p.waitForURL(/youtube\\.com\\/watch/,{timeout:15000}).catch(()=>{});return{content:[{type:"text",text:JSON.stringify({title,url:p.url()})}]};});
+ s.tool("browser_play_youtube","Search YouTube and open the first video.",{query:z.string().min(1)},async({query})=>{const p=await getPage();await p.goto("https://www.youtube.com/results?search_query="+encodeURIComponent(query),{waitUntil:"domcontentloaded",timeout:45000});const l=p.locator("ytd-video-renderer a#video-title").first();await l.waitFor({state:"visible",timeout:20000});const title=(await l.getAttribute("title"))||(await l.innerText());await l.click();await p.waitForURL(/youtube\.com\/watch/,{timeout:15000}).catch(()=>{});return{content:[{type:"text",text:JSON.stringify({title,url:p.url()})}]};});
  return s;
 }
 app.get("/health",(_,res)=>res.status(200).type("text/plain").send("ok"));
