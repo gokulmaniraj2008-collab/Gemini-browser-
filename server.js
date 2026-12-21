@@ -8,6 +8,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { WebSocketServer, WebSocket } from "ws";
 
 const app=express(); app.set("trust proxy",1); app.use(express.json({limit:"2mb"}));
 app.use(cors({origin:process.env.CORS_ORIGIN?.split(",")??"*",exposedHeaders:["Mcp-Session-Id","WWW-Authenticate"]}));
@@ -19,6 +20,7 @@ const MCP_RESOURCE=process.env.MCP_RESOURCE_URL||"https://gemini-browser-mcp.onr
 const JWKS=AUTH_BASE?createRemoteJWKSet(new URL(AUTH_BASE+"/.well-known/jwks.json")):null;
 const sessions=new Map(); let browser; const browserContexts=new Map(); const activePages=new Map(); const controlModes=new Map();
 const liveCursors=new Map();
+const liveStreamTickets=new Map();
 async function moveTrackedMouse(userId,page,x,y){const v=page.viewportSize();if(!v)return;const nx=Math.max(0,Math.min(v.width-1,Math.round(x))),ny=Math.max(0,Math.min(v.height-1,Math.round(y)));liveCursors.set(userId,{x:nx,y:ny,viewport:v,updatedAt:Date.now(),click:false});await page.mouse.move(nx,ny,{steps:18});}
 async function clickTrackedMouse(userId,page,x,y){await moveTrackedMouse(userId,page,x,y);await page.mouse.click(Math.round(x),Math.round(y));const c=liveCursors.get(userId);if(c)liveCursors.set(userId,{...c,click:true,updatedAt:Date.now()});}
 const profileTokens=new Map(), profileLoaded=new Set(), profileSaveTimers=new Map();
@@ -119,8 +121,8 @@ function makeServer(userId){
  });
 
  const LIVE_UI_URI="ui://gemini-browser/live-view-v2.html";
- s.registerResource("browser-live-view",LIVE_UI_URI,{},async()=>({contents:[{uri:LIVE_UI_URI,mimeType:"text/html;profile=mcp-app",text:readFileSync(new URL("./public/browser-live.html",import.meta.url),"utf8"),_meta:{ui:{prefersBorder:true,csp:{connectDomains:[],resourceDomains:[]}},"openai/ui":{availableDisplayModes:["inline","pip","fullscreen"]},"openai/widgetDescription":"Live view of the user's shared Chromium browser. Refreshes screenshots and lets the user take manual control."}}]}));
- const liveSnapshot=async()=>{const p=await getPage(userId),c=await getUserContext(userId),pages=c.pages().filter(x=>!x.isClosed());return{url:p.url(),title:await p.title(),mode:controlModes.get(userId)||"ai",cursor:liveCursors.get(userId)||null,screenshot:(await p.screenshot({type:"jpeg",quality:58})).toString("base64"),viewport:p.viewportSize(),tabs:await Promise.all(pages.map(async(page,index)=>({index,url:page.url(),title:await page.title(),active:page===p}))) };};
+ s.registerResource("browser-live-view",LIVE_UI_URI,{},async()=>({contents:[{uri:LIVE_UI_URI,mimeType:"text/html;profile=mcp-app",text:readFileSync(new URL("./public/browser-live.html",import.meta.url),"utf8"),_meta:{ui:{prefersBorder:true,csp:{connectDomains:["https://gemini-browser-mcp.onrender.com","wss://gemini-browser-mcp.onrender.com"],resourceDomains:[]}},"openai/ui":{availableDisplayModes:["inline","pip","fullscreen"]},"openai/widgetDescription":"Live view of the user's shared Chromium browser. Refreshes screenshots and lets the user take manual control."}}]}));
+ const liveSnapshot=async()=>{const p=await getPage(userId),c=await getUserContext(userId),pages=c.pages().filter(x=>!x.isClosed());const ticket=randomUUID();liveStreamTickets.set(ticket,{userId,expires:Date.now()+60000});return{url:p.url(),title:await p.title(),mode:controlModes.get(userId)||"ai",streamUrl:"wss://gemini-browser-mcp.onrender.com/live/stream?ticket="+ticket,cursor:liveCursors.get(userId)||null,screenshot:(await p.screenshot({type:"jpeg",quality:58})).toString("base64"),viewport:p.viewportSize(),tabs:await Promise.all(pages.map(async(page,index)=>({index,url:page.url(),title:await page.title(),active:page===p}))) };};
  s.registerTool("browser_open_live_view",{title:"Open Gemini Browser live view",description:"Open the interactive live browser panel inside ChatGPT. Shows the same Chromium session used by browser automation and lets the user take manual control.",inputSchema:{},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false},_meta:{ui:{resourceUri:LIVE_UI_URI},"openai/outputTemplate":LIVE_UI_URI,"openai/toolInvocation/invoking":"Opening live browser…","openai/toolInvocation/invoked":"Live browser ready"}},async()=>({structuredContent:{ready:true,message:"The interactive live browser panel is ready."},content:[{type:"text",text:"Opened the shared Gemini Browser live view."}]}));
  s.registerTool("browser_live_snapshot",{title:"Get live browser frame",description:"Internal UI tool: returns the current screenshot and browser state for the live viewer.",inputSchema:{},_meta:{ui:{visibility:["app"]}},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}},async()=>({structuredContent:await liveSnapshot()}));
  s.registerTool("browser_live_action",{title:"Control live browser",description:"Internal UI tool: performs an action from the embedded live browser panel. Enable manual takeover before interacting.",inputSchema:{action:z.enum(["mode","navigate","back","forward","reload","click","type","key","scroll"]),mode:z.enum(["ai","manual"]).optional(),url:z.string().optional(),x:z.number().optional(),y:z.number().optional(),text:z.string().max(5000).optional(),pressEnter:z.boolean().optional(),key:z.enum(["Enter","Tab","Escape","Backspace","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Home","End","PageUp","PageDown"]).optional(),deltaY:z.number().min(-3000).max(3000).optional()},_meta:{ui:{visibility:["app"]}},annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:true}},async({action,mode,url,x,y,text,pressEnter,key,deltaY})=>{
@@ -141,6 +143,22 @@ function makeServer(userId){
  return s;
 }
 
+const streamWss=new WebSocketServer({noServer:true});
+const liveHttpServer=
+liveHttpServer.on("upgrade",(req,socket,head)=>{
+ try{const u=new URL(req.url,"http://localhost");if(u.pathname!=="/live/stream"){socket.destroy();return;}const ticket=u.searchParams.get("ticket"),entry=liveStreamTickets.get(ticket);liveStreamTickets.delete(ticket);if(!entry||entry.expires<Date.now()){socket.destroy();return;}streamWss.handleUpgrade(req,socket,head,ws=>streamWss.emit("connection",ws,{userId:entry.userId}));}catch{socket.destroy();}
+});
+streamWss.on("connection",async(ws,{userId})=>{
+ let closed=false,cdp=null;
+ const stop=async()=>{closed=true;try{if(cdp){await cdp.send("Page.stopScreencast").catch(()=>{});await cdp.detach().catch(()=>{});}}catch{}};
+ ws.on("close",stop);ws.on("error",stop);
+ try{const page=await getPage(userId);cdp=await page.context().newCDPSession(page);
+ cdp.on("Page.screencastFrame",async event=>{if(closed||ws.readyState!==WebSocket.OPEN)return;try{ws.send(JSON.stringify({type:"frame",data:event.data}));}catch{}finally{await cdp.send("Page.screencastFrameAck",{sessionId:event.sessionId}).catch(()=>{});}});
+ await cdp.send("Page.startScreencast",{format:"jpeg",quality:65,maxWidth:1280,maxHeight:900,everyNthFrame:1});
+ const timer=setInterval(()=>{if(!closed&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:"cursor",cursor:liveCursors.get(userId)||null,viewport:page.viewportSize()}));},60);
+ ws.on("close",()=>clearInterval(timer));
+ }catch(error){if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:"error",message:error.message}));ws.close();}
+});
 app.get("/live/frame.jpg",requireOAuth,async(req,res)=>{
  try{const p=await getPage(req.auth.userId);const buf=await p.screenshot({type:"jpeg",quality:60});res.set("Content-Type","image/jpeg").set("Cache-Control","no-store").send(buf);}
  catch(err){res.status(503).type("text/plain").send("Browser not ready: "+err.message);}
