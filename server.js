@@ -93,23 +93,47 @@ app.post("/live/click",async(req,res)=>{
   await p.mouse.click(Math.round(x),Math.round(y));res.json({ok:true,x:Math.round(x),y:Math.round(y)});
  }catch(err){res.status(500).json({ok:false,error:err.message});}
 });
+
+function checkLiveToken(req,res){
+ if(!process.env.LIVE_CONTROL_TOKEN){res.status(503).json({ok:false,error:"Set LIVE_CONTROL_TOKEN in Render environment."});return false;}
+ if((req.get("x-live-control-token")||"")!==process.env.LIVE_CONTROL_TOKEN){res.status(401).json({ok:false,error:"Unauthorized"});return false;}
+ return true;
+}
+app.post("/live/type",async(req,res)=>{
+ try{if(!checkLiveToken(req,res))return;const {text,pressEnter=false}=req.body??{};
+ if(typeof text!=="string"||!text.length)return res.status(400).json({ok:false,error:"Text is required"});
+ if(text.length>5000)return res.status(413).json({ok:false,error:"Text too long"});
+ const p=await getPage();await p.keyboard.type(text);if(pressEnter)await p.keyboard.press("Enter");
+ res.json({ok:true,typed:text,pressEnter});
+ }catch(err){res.status(500).json({ok:false,error:err.message});}
+});
+app.post("/live/key",async(req,res)=>{
+ try{if(!checkLiveToken(req,res))return;const {key}=req.body??{};
+ const allowed=["Enter","Tab","Escape","Backspace","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Home","End","PageUp","PageDown"];
+ if(typeof key!=="string"||!allowed.includes(key))return res.status(400).json({ok:false,error:"Unsupported key"});
+ const p=await getPage();await p.keyboard.press(key);res.json({ok:true,key});
+ }catch(err){res.status(500).json({ok:false,error:err.message});}
+});
+app.post("/live/scroll",async(req,res)=>{
+ try{if(!checkLiveToken(req,res))return;const {deltaY=500}=req.body??{};
+ if(typeof deltaY!=="number"||!Number.isFinite(deltaY)||Math.abs(deltaY)>3000)return res.status(400).json({ok:false,error:"Invalid deltaY"});
+ const p=await getPage();await p.mouse.wheel(0,deltaY);res.json({ok:true,deltaY});
+ }catch(err){res.status(500).json({ok:false,error:err.message});}
+});
+
 app.get("/live",(_,res)=>{
  res.type("html").send(\`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Gemini Browser Live</title>
- <style>*{box-sizing:border-box}body{margin:0;background:#111;color:#fff;font:14px system-ui;text-align:center}.bar{padding:10px;color:#ccc;position:sticky;top:0;background:#181818;z-index:2}.stage{position:relative;display:inline-block;max-width:100%;margin:8px auto}img{display:block;max-width:100%;height:auto;border:1px solid #333;cursor:crosshair}.dot{position:absolute;width:14px;height:14px;margin:-7px;border-radius:50%;border:2px solid #4ade80;pointer-events:none;animation:pop .45s ease-out forwards}@keyframes pop{to{transform:scale(2.2);opacity:0}}</style>
- </head><body><div class="bar" id="status">Live Preview — click to interact · refreshes every 1.5s</div><div class="stage" id="stage"><img id="screen" src="/live/frame.jpg" alt="Browser View"></div>
+ <style>*{box-sizing:border-box}body{margin:0;background:#111;color:#fff;font:14px system-ui;text-align:center}.controls{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;padding:8px;background:#1b1b1b;border-bottom:1px solid #333;position:sticky;top:0;z-index:10}input{flex:1 1 220px;max-width:360px;padding:8px 10px;border-radius:6px;border:1px solid #444;background:#0f0f0f;color:#fff;font-size:14px}button{padding:8px 11px;border-radius:6px;border:1px solid #444;background:#272727;color:#fff;cursor:pointer}.bar{padding:7px;font-size:12px;color:#aaa}.stage{position:relative;display:inline-block;max-width:100%}img{display:block;max-width:100%;height:auto;border:1px solid #333;cursor:crosshair}.dot{position:absolute;width:14px;height:14px;margin:-7px;border-radius:50%;border:2px solid #4ade80;pointer-events:none;animation:pop .45s ease-out forwards}@keyframes pop{to{transform:scale(2.2);opacity:0}}</style></head><body>
+ <div class="controls"><input id="textInput" type="text" placeholder="Type into active browser field…"><button id="typeBtn">Type</button><button id="typeEnterBtn">Type + Enter</button><button id="enterBtn">Enter</button><button id="scrollUpBtn">↑ Up</button><button id="scrollDownBtn">↓ Down</button></div>
+ <div class="bar" id="status">Live Preview — click a field first, then type · refreshes every 1.5s</div><div class="stage" id="stage"><img id="screen" src="/live/frame.jpg" alt="Browser View"></div>
  <script>
- const img=document.getElementById("screen"),stage=document.getElementById("stage"),status=document.getElementById("status");
- const token=sessionStorage.getItem("liveControlToken")||prompt("Live control token (set LIVE_CONTROL_TOKEN in Render):")||"";
- if(token)sessionStorage.setItem("liveControlToken",token);
+ const img=document.getElementById("screen"),stage=document.getElementById("stage"),status=document.getElementById("status"),textInput=document.getElementById("textInput");
+ const token=sessionStorage.getItem("liveControlToken")||prompt("Live control token:")||"";if(token)sessionStorage.setItem("liveControlToken",token);
  function refreshFrame(){img.src="/live/frame.jpg?t="+Date.now();}setInterval(refreshFrame,1500);
- img.addEventListener("click",async e=>{
-  if(!img.naturalWidth||!img.naturalHeight)return;const rect=img.getBoundingClientRect();
-  const x=(e.clientX-rect.left)*(img.naturalWidth/rect.width),y=(e.clientY-rect.top)*(img.naturalHeight/rect.height);
-  const dot=document.createElement("div");dot.className="dot";dot.style.left=(e.clientX-rect.left)+"px";dot.style.top=(e.clientY-rect.top)+"px";stage.appendChild(dot);setTimeout(()=>dot.remove(),450);
-  status.textContent="Clicking ("+Math.round(x)+", "+Math.round(y)+")…";
-  try{const r=await fetch("/live/click",{method:"POST",headers:{"Content-Type":"application/json","X-Live-Control-Token":token},body:JSON.stringify({x,y})});const data=await r.json();if(!r.ok)throw new Error(data.error||"Click failed");status.textContent="Clicked ("+data.x+", "+data.y+")";setTimeout(refreshFrame,200);}
-  catch(err){status.textContent=err.message;}
- });
+ async function sendAction(path,body,message){try{const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-Live-Control-Token":token},body:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw new Error(d.error||"Action failed");status.textContent=message;setTimeout(refreshFrame,180);}catch(e){status.textContent=e.message;}}
+ img.addEventListener("click",e=>{if(!img.naturalWidth||!img.naturalHeight)return;const rect=img.getBoundingClientRect(),x=(e.clientX-rect.left)*(img.naturalWidth/rect.width),y=(e.clientY-rect.top)*(img.naturalHeight/rect.height);const dot=document.createElement("div");dot.className="dot";dot.style.left=(e.clientX-rect.left)+"px";dot.style.top=(e.clientY-rect.top)+"px";stage.appendChild(dot);setTimeout(()=>dot.remove(),450);sendAction("/live/click",{x,y},"Clicked ("+Math.round(x)+", "+Math.round(y)+")");});
+ async function handleType(pressEnter){const value=textInput.value;if(!value)return;await sendAction("/live/type",{text:value,pressEnter},pressEnter?"Typed and pressed Enter":"Typed text");textInput.value="";}
+ document.getElementById("typeBtn").onclick=()=>handleType(false);document.getElementById("typeEnterBtn").onclick=()=>handleType(true);document.getElementById("enterBtn").onclick=()=>sendAction("/live/key",{key:"Enter"},"Pressed Enter");document.getElementById("scrollUpBtn").onclick=()=>sendAction("/live/scroll",{deltaY:-500},"Scrolled up");document.getElementById("scrollDownBtn").onclick=()=>sendAction("/live/scroll",{deltaY:500},"Scrolled down");textInput.addEventListener("keydown",e=>{if(e.key==="Enter")handleType(true);});
  </script></body></html>\`);
 });
 
