@@ -48,7 +48,7 @@ async function withPreview(p,message){
 async function getPage(userId="live"){
  if(!browser||!browser.isConnected()){browser=await chromium.launch({headless:true,args:["--no-sandbox","--disable-setuid-sandbox","--disable-dev-shm-usage"]});}
  let context=browserContexts.get(userId);
- if(!context||context.browser()?.isConnected()!==true){context=await browser.newContext({viewport:{width:1365,height:900},userAgent:"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",locale:"en-US"});browserContexts.set(userId,context);}
+ if(!context||context.browser()?.isConnected()!==true){let storageState;if(!profileLoaded.has(userId)){profileLoaded.add(userId);try{storageState=await loadProfileState(userId);}catch(error){profileLoaded.delete(userId);throw error;}}context=await browser.newContext({...(storageState?{storageState}:{}),viewport:{width:1365,height:900},userAgent:"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",locale:"en-US"});browserContexts.set(userId,context);watchProfilePages(userId,context);}
  let page=activePages.get(userId);
  if(!page||page.isClosed())page=context.pages().find(p=>!p.isClosed())||await context.newPage();
  activePages.set(userId,page);
