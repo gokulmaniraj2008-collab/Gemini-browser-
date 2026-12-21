@@ -2,6 +2,7 @@ import express from "express";
 import cors from "cors";
 import { chromium } from "playwright";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -94,6 +95,27 @@ function makeServer(userId){
   await p.waitForURL(/youtube\.com\/watch/,{timeout:12000}).catch(()=>{});
   return{content:[{type:"text",text:JSON.stringify({title,url:cleanUrl||cleanYouTubeUrl(p.url()),searchUrl})}]};
  });
+
+ const LIVE_UI_URI="ui://gemini-browser/live-view-v1.html";
+ s.registerResource("browser-live-view",LIVE_UI_URI,{},async()=>({contents:[{uri:LIVE_UI_URI,mimeType:"text/html;profile=mcp-app",text:readFileSync(new URL("./public/browser-live.html",import.meta.url),"utf8"),_meta:{ui:{prefersBorder:true,csp:{connectDomains:[],resourceDomains:[]}},"openai/ui":{availableDisplayModes:["inline","pip","fullscreen"]},"openai/widgetDescription":"Live view of the user's shared Chromium browser. Refreshes screenshots and lets the user take manual control."}}]}));
+ const liveSnapshot=async()=>{const p=await getPage(userId),c=await getUserContext(userId),pages=c.pages().filter(x=>!x.isClosed());return{url:p.url(),title:await p.title(),mode:controlModes.get(userId)||"ai",screenshot:(await p.screenshot({type:"jpeg",quality:58})).toString("base64"),viewport:p.viewportSize(),tabs:await Promise.all(pages.map(async(page,index)=>({index,url:page.url(),title:await page.title(),active:page===p}))) };};
+ s.registerTool("browser_open_live_view",{title:"Open Gemini Browser live view",description:"Open the interactive live browser panel inside ChatGPT. Shows the same Chromium session used by browser automation and lets the user take manual control.",inputSchema:{},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false},_meta:{ui:{resourceUri:LIVE_UI_URI},"openai/outputTemplate":LIVE_UI_URI,"openai/toolInvocation/invoking":"Opening live browser…","openai/toolInvocation/invoked":"Live browser ready"}},async()=>({structuredContent:{ready:true,message:"The interactive live browser panel is ready."},content:[{type:"text",text:"Opened the shared Gemini Browser live view."}]}));
+ s.registerTool("browser_live_snapshot",{title:"Get live browser frame",description:"Internal UI tool: returns the current screenshot and browser state for the live viewer.",inputSchema:{},_meta:{ui:{visibility:["app"]}},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false}},async()=>({structuredContent:await liveSnapshot()}));
+ s.registerTool("browser_live_action",{title:"Control live browser",description:"Internal UI tool: performs an action from the embedded live browser panel. Enable manual takeover before interacting.",inputSchema:{action:z.enum(["mode","navigate","back","forward","reload","click","type","key","scroll"]),mode:z.enum(["ai","manual"]).optional(),url:z.string().optional(),x:z.number().optional(),y:z.number().optional(),text:z.string().max(5000).optional(),pressEnter:z.boolean().optional(),key:z.enum(["Enter","Tab","Escape","Backspace","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Home","End","PageUp","PageDown"]).optional(),deltaY:z.number().min(-3000).max(3000).optional()},_meta:{ui:{visibility:["app"]}},annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:true}},async({action,mode,url,x,y,text,pressEnter,key,deltaY})=>{
+  if(action==="mode"){if(!mode)throw new Error("Choose ai or manual mode.");controlModes.set(userId,mode);return{structuredContent:await liveSnapshot()};}
+  if(controlModes.get(userId)!=="manual")throw new Error("Select Take control before using browser controls.");
+  const p=await getPage(userId);
+  if(action==="navigate"){let target;try{target=new URL(url||"");}catch{throw new Error("Enter a valid website URL.");}if(!["http:","https:"].includes(target.protocol))throw new Error("Only HTTP and HTTPS URLs are allowed.");await p.goto(target.toString(),{waitUntil:"domcontentloaded",timeout:45000});}
+  else if(action==="back")await p.goBack({waitUntil:"domcontentloaded"}).catch(()=>{});
+  else if(action==="forward")await p.goForward({waitUntil:"domcontentloaded"}).catch(()=>{});
+  else if(action==="reload")await p.reload({waitUntil:"domcontentloaded"});
+  else if(action==="click"){const v=p.viewportSize();if(!v||!Number.isFinite(x)||!Number.isFinite(y)||x<0||y<0||x>=v.width||y>=v.height)throw new Error("Click coordinates are outside the browser viewport.");await p.mouse.click(Math.round(x),Math.round(y));}
+  else if(action==="type"){if(typeof text!=="string"||!text.length)throw new Error("Enter text to type.");await p.keyboard.type(text);if(pressEnter)await p.keyboard.press("Enter");}
+  else if(action==="key"){if(!key)throw new Error("Choose a supported key.");await p.keyboard.press(key);}
+  else if(action==="scroll")await p.mouse.wheel(0,deltaY??600);
+  return{structuredContent:await liveSnapshot()};
+ });
+
  return s;
 }
 
