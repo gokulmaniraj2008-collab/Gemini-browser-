@@ -144,7 +144,7 @@ function makeServer(userId){
 }
 
 const streamWss=new WebSocketServer({noServer:true});
-const liveHttpServer=
+const liveHttpServer=app.listen(PORT,"0.0.0.0",()=>console.log("Gemini Browser MCP OAuth server listening on "+PORT));
 liveHttpServer.on("upgrade",(req,socket,head)=>{
  try{const u=new URL(req.url,"http://localhost");if(u.pathname!=="/live/stream"){socket.destroy();return;}const ticket=u.searchParams.get("ticket"),entry=liveStreamTickets.get(ticket);liveStreamTickets.delete(ticket);if(!entry||entry.expires<Date.now()){socket.destroy();return;}streamWss.handleUpgrade(req,socket,head,ws=>streamWss.emit("connection",ws,{userId:entry.userId}));}catch{socket.destroy();}
 });
@@ -169,7 +169,7 @@ app.post("/live/click",requireOAuth,async(req,res)=>{
   if(typeof x!=="number"||typeof y!=="number"||!Number.isFinite(x)||!Number.isFinite(y))return res.status(400).json({ok:false,error:"Invalid x/y coordinates"});
   const p=await getPage(req.auth.userId),viewport=p.viewportSize();
   if(!viewport||x<0||y<0||x>=viewport.width||y>=viewport.height)return res.status(400).json({ok:false,error:"Coordinates outside browser viewport",viewport});
-  await p.mouse.click(Math.round(x),Math.round(y));res.json({ok:true,x:Math.round(x),y:Math.round(y)});
+  await clickTrackedMouse(req.auth.userId,p,x,y);res.json({ok:true,x:Math.round(x),y:Math.round(y)});
  }catch(err){res.status(500).json({ok:false,error:err.message});}
 });
 
