@@ -24,6 +24,7 @@ async function requireOAuth(req,res,next){
  const token=/^Bearer\s+(.+)$/i.exec(req.headers.authorization||"")?.[1]; if(!token)return unauthorized(res);
  try{const {payload}=await jwtVerify(token,JWKS,{issuer:AUTH_BASE,audience:"authenticated"});if(!payload.sub)return unauthorized(res);req.auth={userId:payload.sub,claims:payload};next();}catch{return unauthorized(res);}
 }
+async function withPreview(p,message){const b=await p.screenshot({type:"jpeg",quality:55});return{content:[{type:"text",text:message},{type:"image",data:b.toString("base64"),mimeType:"image/jpeg"}]};}
 async function getPage(){
  if(!browser||!browser.isConnected()){browser=await chromium.launch({headless:true,args:["--no-sandbox","--disable-setuid-sandbox","--disable-dev-shm-usage"]});context=await browser.newContext({viewport:{width:1365,height:900},userAgent:"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",locale:"en-US"});page=await context.newPage();page.setDefaultTimeout(15000);}
  if(!page||page.isClosed())page=await context.newPage();return page;
@@ -43,12 +44,12 @@ function cleanYouTubeUrl(rawUrl){
 }
 function makeServer(){
  const s=new McpServer({name:"gemini-browser-mcp",version:"1.1.0"});
- s.tool("browser_navigate","Open a website URL.",{url:z.string().url()},async({url})=>{const p=await getPage();await p.goto(url,{waitUntil:"domcontentloaded",timeout:45000});return{content:[{type:"text",text:JSON.stringify({title:await p.title(),url:p.url()})}]};});
- s.tool("browser_click","Click an element by selector.",{selector:z.string().min(1)},async({selector})=>{const p=await getPage();await p.locator(selector).first().click();return{content:[{type:"text",text:"Clicked "+selector+"; "+p.url()}]};});
- s.tool("browser_type","Type into an input.",{selector:z.string().min(1),text:z.string(),pressEnter:z.boolean().optional().default(false)},async({selector,text,pressEnter})=>{const p=await getPage();const l=p.locator(selector).first();await l.fill(text);if(pressEnter)await l.press("Enter");return{content:[{type:"text",text:"Typed into "+selector}]};});
- s.tool("browser_scroll","Scroll the current page.",{deltaX:z.number().default(0),deltaY:z.number().default(700)},async({deltaX,deltaY})=>{const p=await getPage();await p.evaluate(({x,y})=>window.scrollBy(x,y),{x:deltaX,y:deltaY});return{content:[{type:"text",text:"Scrolled "+deltaX+","+deltaY}]};});
+ s.tool("browser_navigate","Open a website URL.",{url:z.string().url()},async({url})=>{const p=await getPage();await p.goto(url,{waitUntil:"domcontentloaded",timeout:45000});return await withPreview(p,JSON.stringify({title:await p.title(),url:p.url()}));});
+ s.tool("browser_click","Click an element by selector.",{selector:z.string().min(1)},async({selector})=>{const p=await getPage();await p.locator(selector).first().click();return await withPreview(p,"Clicked "+selector+"; "+p.url());});
+ s.tool("browser_type","Type into an input.",{selector:z.string().min(1),text:z.string(),pressEnter:z.boolean().optional().default(false)},async({selector,text,pressEnter})=>{const p=await getPage();const l=p.locator(selector).first();await l.fill(text);if(pressEnter)await l.press("Enter");return await withPreview(p,"Typed into "+selector);});
+ s.tool("browser_scroll","Scroll the current page.",{deltaX:z.number().default(0),deltaY:z.number().default(700)},async({deltaX,deltaY})=>{const p=await getPage();await p.evaluate(({x,y})=>window.scrollBy(x,y),{x:deltaX,y:deltaY});return await withPreview(p,"Scrolled "+deltaX+","+deltaY+"; "+p.url());});
  s.tool("browser_extract","Extract visible text and top links.",{selector:z.string().optional(),maxChars:z.number().int().min(500).max(20000).default(8000)},async({selector,maxChars})=>{const p=await getPage();const d=await p.evaluate(({selector,limit})=>{const root=selector?document.querySelector(selector):document.body;return{title:document.title,url:location.href,text:(root?.innerText||"").slice(0,limit),links:Array.from((root||document).querySelectorAll("a[href]")).slice(0,30).map(a=>({text:(a.innerText||"").trim().slice(0,160),href:a.href}))};},{selector,limit:maxChars});return{content:[{type:"text",text:JSON.stringify(d)}]};});
- s.tool("browser_screenshot","Capture a JPEG screenshot as base64.",{fullPage:z.boolean().default(false)},async({fullPage})=>{const p=await getPage();const b=await p.screenshot({fullPage,type:"jpeg",quality:75});return{content:[{type:"text",text:b.toString("base64")}]};});
+ s.tool("browser_screenshot","Capture a JPEG screenshot as base64.",{fullPage:z.boolean().default(false)},async({fullPage})=>{const p=await getPage();const b=await p.screenshot({fullPage,type:"jpeg",quality:75});return{content:[{type:"image",data:b.toString("base64"),mimeType:"image/jpeg"}]};});
  s.tool("browser_play_youtube","Search YouTube, open the first video, and return its clean title and URL.",{query:z.string().min(1)},async({query})=>{
   const p=await getPage();
   const searchUrl="https://www.youtube.com/results?search_query="+encodeURIComponent(query);
