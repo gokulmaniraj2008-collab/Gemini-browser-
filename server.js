@@ -80,7 +80,7 @@ function makeServer(userId){
  s.tool("browser_forward","Go forward in the active tab.",{},async()=>{assertAiControl(userId);const p=await getPage(userId);await p.goForward({waitUntil:"domcontentloaded"}).catch(()=>{});return await withPreview(p,JSON.stringify({url:p.url(),title:await p.title(),action:"forward"}));});
  s.tool("browser_reload","Reload the active tab.",{},async()=>{assertAiControl(userId);const p=await getPage(userId);await p.reload({waitUntil:"domcontentloaded"});return await withPreview(p,JSON.stringify({url:p.url(),title:await p.title(),action:"reload"}));});
  s.tool("browser_get_state","Get active tab and all tab metadata.",{},async()=>{const c=await getUserContext(userId);const pages=c.pages().filter(p=>!p.isClosed());const active=await getPage(userId);return{content:[{type:"text",text:JSON.stringify({activeUrl:active.url(),activeTitle:await active.title(),tabs:await Promise.all(pages.map(async(p,index)=>({index,url:p.url(),title:await p.title(),active:p===active})))})}]};});
- s.tool("browser_new_tab","Open a new tab, optionally at a URL.",{url:z.string().url().optional()},async({url})=>{assertAiControl(userId);const c=await getUserContext(userId);const p=await c.newPage();activePages.set(userId,p);p.setDefaultTimeout(15000);if(url)await p.goto(url,{waitUntil:"domcontentloaded",timeout:45000});return await withPreview(p,JSON.stringify({action:"new_tab",url:p.url(),title:await p.title(),tabIndex:c.pages().indexOf(p)}));});
+ s.tool("browser_new_tab","Open a new tab, optionally at a URL.",{url:z.string().url().optional()},async({url})=>{assertAiControl(userId);const c=await getUserContext(userId);const p=await c.newPage();activePages.set(userId,p);p.setDefaultTimeout(15000);if(url)await p.goto(url,{waitUntil:"commit",timeout:15000});return await withPreview(p,JSON.stringify({action:"new_tab",url:p.url(),title:await p.title(),tabIndex:c.pages().indexOf(p)}));});
  s.tool("browser_switch_tab","Switch active tab by zero-based tab index.",{index:z.number().int().min(0)},async({index})=>{assertAiControl(userId);const c=await getUserContext(userId);const pages=c.pages().filter(p=>!p.isClosed());if(index>=pages.length)throw new Error("Tab index out of range");const p=pages[index];activePages.set(userId,p);await p.bringToFront();return await withPreview(p,JSON.stringify({action:"switch_tab",index,url:p.url(),title:await p.title()}));});
  s.tool("browser_close_tab","Close a tab by zero-based index; if omitted, close the active tab.",{index:z.number().int().min(0).optional()},async({index})=>{assertAiControl(userId);const c=await getUserContext(userId);const pages=c.pages().filter(p=>!p.isClosed());const active=await getPage(userId);const target=index===undefined?active:pages[index];if(!target)throw new Error("Tab index out of range");if(pages.length===1){await target.goto("about:blank");activePages.set(userId,target);return{content:[{type:"text",text:"Last tab reset to blank; browser context remains open."}]};}await target.close();const remaining=c.pages().filter(p=>!p.isClosed());const p=remaining[Math.max(0,Math.min(index??remaining.length-1,remaining.length-1))]||remaining[0];activePages.set(userId,p);await p.bringToFront();return await withPreview(p,JSON.stringify({action:"close_tab",url:p.url(),title:await p.title(),tabs:remaining.length}));});
 
@@ -94,12 +94,11 @@ function makeServer(userId){
  s.tool("browser_play_youtube","Search YouTube, open the first video, and return its clean title and URL.",{query:z.string().min(1)},async({query})=>{assertAiControl(userId);
   const p=await getPage(userId);
   const searchUrl="https://www.youtube.com/results?search_query="+encodeURIComponent(query);
-  await p.goto(searchUrl,{waitUntil:"domcontentloaded",timeout:45000});
-  await p.waitForTimeout(4500);
-  await p.waitForFunction(()=>document.querySelectorAll('a[href*="/watch?v="]').length>0||/captcha|unusual traffic|not a bot/i.test(document.body?.innerText||""),{timeout:12000}).catch(()=>{});
+  await p.goto(searchUrl,{waitUntil:"commit",timeout:15000});
+  await p.waitForFunction(()=>document.querySelectorAll('a[href*="/watch?v="]').length>0||/captcha|unusual traffic|not a bot/i.test(document.body?.innerText||""),{timeout:7000}).catch(()=>{});
   for(const label of ["Accept all","Reject all","I agree","Accept"]){
    const b=p.getByRole("button",{name:new RegExp("^"+label+"$","i")}).first();
-   if(await b.isVisible().catch(()=>false)){await b.click({timeout:2500}).catch(()=>{});await p.waitForTimeout(1000);break;}
+   if(await b.isVisible().catch(()=>false)){await b.click({timeout:2500}).catch(()=>{});break;}
   }
   const selectors=['ytd-video-renderer a#video-title','a#video-title[href*="/watch"]','a[href*="/watch?v="]'];
   let link=null;
@@ -126,7 +125,7 @@ function makeServer(userId){
   if(action==="mode"){if(!mode)throw new Error("Choose ai or manual mode.");controlModes.set(userId,mode);return{structuredContent:await liveSnapshot()};}
   if(controlModes.get(userId)!=="manual")throw new Error("Select Take control before using browser controls.");
   const p=await getPage(userId);
-  if(action==="navigate"){let target;try{target=new URL(url||"");}catch{throw new Error("Enter a valid website URL.");}if(!["http:","https:"].includes(target.protocol))throw new Error("Only HTTP and HTTPS URLs are allowed.");await p.goto(target.toString(),{waitUntil:"domcontentloaded",timeout:45000});}
+  if(action==="navigate"){let target;try{target=new URL(url||"");}catch{throw new Error("Enter a valid website URL.");}if(!["http:","https:"].includes(target.protocol))throw new Error("Only HTTP and HTTPS URLs are allowed.");await p.goto(target.toString(),{waitUntil:"commit",timeout:15000});}
   else if(action==="back")await p.goBack({waitUntil:"domcontentloaded"}).catch(()=>{});
   else if(action==="forward")await p.goForward({waitUntil:"domcontentloaded"}).catch(()=>{});
   else if(action==="reload")await p.reload({waitUntil:"domcontentloaded"});
@@ -207,7 +206,7 @@ app.post("/live/mode",requireOAuth,async(req,res)=>{
  controlModes.set(req.auth.userId,mode);res.json({ok:true,mode});
 });
 app.post("/live/navigate",requireOAuth,async(req,res)=>{
- try{const {url}=req.body||{};let target;try{target=new URL(url);}catch{return res.status(400).json({ok:false,error:"Enter a valid URL"});}if(!["http:","https:"].includes(target.protocol))return res.status(400).json({ok:false,error:"Only HTTP and HTTPS URLs are allowed"});const p=await getPage(req.auth.userId);await p.goto(target.toString(),{waitUntil:"domcontentloaded",timeout:45000});res.json({ok:true,url:p.url(),title:await p.title()});}
+ try{const {url}=req.body||{};let target;try{target=new URL(url);}catch{return res.status(400).json({ok:false,error:"Enter a valid URL"});}if(!["http:","https:"].includes(target.protocol))return res.status(400).json({ok:false,error:"Only HTTP and HTTPS URLs are allowed"});const p=await getPage(req.auth.userId);await p.goto(target.toString(),{waitUntil:"commit",timeout:15000});res.json({ok:true,url:p.url(),title:await p.title()});}
  catch(err){res.status(500).json({ok:false,error:err.message});}
 });
 app.post("/live/history/:action",requireOAuth,async(req,res)=>{
