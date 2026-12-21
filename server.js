@@ -41,14 +41,11 @@ async function requireOAuth(req,res,next){
  try{const {payload}=await jwtVerify(token,JWKS,{issuer:AUTH_BASE,audience:"authenticated"});if(!payload.sub)return unauthorized(res);req.auth={userId:payload.sub,claims:payload};profileTokens.set(payload.sub,token);next();}catch{return unauthorized(res);}
 }
 async function withPreview(p,message){
+ // Fast path: browser actions must never wait for a screenshot/font readiness.
+ // The live-view stream and explicit browser_screenshot tool own visual capture.
  const pageUrl=p.url();
  const pageTitle=await p.title().catch(()=>"");
- try{
-  const b=await p.screenshot({type:"jpeg",quality:55,timeout:5000,animations:"disabled"});
-  return{content:[{type:"text",text:JSON.stringify({message,url:pageUrl,title:pageTitle,screenshot:"captured"})},{type:"image",data:b.toString("base64"),mimeType:"image/jpeg"}]};
- }catch(error){
-  return{content:[{type:"text",text:JSON.stringify({message,url:pageUrl,title:pageTitle,screenshot:"unavailable",screenshotError:error.message})}]};
- }
+ return{content:[{type:"text",text:JSON.stringify({message,url:pageUrl,title:pageTitle,preview:"available_in_live_view"})}]};
 }
 async function getPage(userId="live"){
  if(!browser||!browser.isConnected()){browser=await chromium.launch({headless:true,args:["--no-sandbox","--disable-setuid-sandbox","--disable-dev-shm-usage"]});}
@@ -57,7 +54,7 @@ async function getPage(userId="live"){
  let page=activePages.get(userId);
  if(!page||page.isClosed())page=context.pages().find(p=>!p.isClosed())||await context.newPage();
  activePages.set(userId,page);
- page.setDefaultTimeout(15000);
+ page.setDefaultTimeout(7000);
  return page;
 }
 async function getUserContext(userId){await getPage(userId);return browserContexts.get(userId);}
@@ -78,7 +75,7 @@ function cleanYouTubeUrl(rawUrl){
 }
 function makeServer(userId){
  const s=new McpServer({name:"gemini-browser-mcp",version:"1.1.0"});
- s.tool("browser_navigate","Open a website URL.",{url:z.string().url()},async({url})=>{assertAiControl(userId);const p=await getPage(userId);await p.goto(url,{waitUntil:"domcontentloaded",timeout:45000});return await withPreview(p,JSON.stringify({title:await p.title(),url:p.url()}));});
+ s.tool("browser_navigate","Open a website URL.",{url:z.string().url()},async({url})=>{assertAiControl(userId);const p=await getPage(userId);await p.goto(url,{waitUntil:"commit",timeout:15000});return await withPreview(p,JSON.stringify({title:await p.title(),url:p.url(),navigation:"committed"}));});
  s.tool("browser_back","Go back in the active tab.",{},async()=>{assertAiControl(userId);const p=await getPage(userId);await p.goBack({waitUntil:"domcontentloaded"}).catch(()=>{});return await withPreview(p,JSON.stringify({url:p.url(),title:await p.title(),action:"back"}));});
  s.tool("browser_forward","Go forward in the active tab.",{},async()=>{assertAiControl(userId);const p=await getPage(userId);await p.goForward({waitUntil:"domcontentloaded"}).catch(()=>{});return await withPreview(p,JSON.stringify({url:p.url(),title:await p.title(),action:"forward"}));});
  s.tool("browser_reload","Reload the active tab.",{},async()=>{assertAiControl(userId);const p=await getPage(userId);await p.reload({waitUntil:"domcontentloaded"});return await withPreview(p,JSON.stringify({url:p.url(),title:await p.title(),action:"reload"}));});
