@@ -28,6 +28,19 @@ async function getPage(){
  if(!browser||!browser.isConnected()){browser=await chromium.launch({headless:true,args:["--no-sandbox","--disable-setuid-sandbox","--disable-dev-shm-usage"]});context=await browser.newContext({viewport:{width:1365,height:900},userAgent:"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",locale:"en-US"});page=await context.newPage();page.setDefaultTimeout(15000);}
  if(!page||page.isClosed())page=await context.newPage();return page;
 }
+function cleanYouTubeUrl(rawUrl){
+ if(!rawUrl)return rawUrl;
+ try{
+  const parsed=new URL(rawUrl,"https://www.youtube.com");
+  if(parsed.hostname.includes("google.")&&parsed.pathname.includes("/sorry")){
+   const target=parsed.searchParams.get("continue");
+   if(target)return cleanYouTubeUrl(target);
+  }
+  const videoId=parsed.searchParams.get("v");
+  if(videoId)return "https://www.youtube.com/watch?v="+videoId;
+  return parsed.toString();
+ }catch{return rawUrl;}
+}
 function makeServer(){
  const s=new McpServer({name:"gemini-browser-mcp",version:"1.1.0"});
  s.tool("browser_navigate","Open a website URL.",{url:z.string().url()},async({url})=>{const p=await getPage();await p.goto(url,{waitUntil:"domcontentloaded",timeout:45000});return{content:[{type:"text",text:JSON.stringify({title:await p.title(),url:p.url()})}]};});
@@ -36,7 +49,31 @@ function makeServer(){
  s.tool("browser_scroll","Scroll the current page.",{deltaX:z.number().default(0),deltaY:z.number().default(700)},async({deltaX,deltaY})=>{const p=await getPage();await p.evaluate(({x,y})=>window.scrollBy(x,y),{x:deltaX,y:deltaY});return{content:[{type:"text",text:"Scrolled "+deltaX+","+deltaY}]};});
  s.tool("browser_extract","Extract visible text and top links.",{selector:z.string().optional(),maxChars:z.number().int().min(500).max(20000).default(8000)},async({selector,maxChars})=>{const p=await getPage();const d=await p.evaluate(({selector,limit})=>{const root=selector?document.querySelector(selector):document.body;return{title:document.title,url:location.href,text:(root?.innerText||"").slice(0,limit),links:Array.from((root||document).querySelectorAll("a[href]")).slice(0,30).map(a=>({text:(a.innerText||"").trim().slice(0,160),href:a.href}))};},{selector,limit:maxChars});return{content:[{type:"text",text:JSON.stringify(d)}]};});
  s.tool("browser_screenshot","Capture a JPEG screenshot as base64.",{fullPage:z.boolean().default(false)},async({fullPage})=>{const p=await getPage();const b=await p.screenshot({fullPage,type:"jpeg",quality:75});return{content:[{type:"text",text:b.toString("base64")}]};});
- s.tool("browser_play_youtube","Search YouTube and open the first available video, with consent and layout fallbacks.",{query:z.string().min(1)},async({query})=>{const p=await getPage();const searchUrl="https://www.youtube.com/results?search_query="+encodeURIComponent(query);await p.goto(searchUrl,{waitUntil:"domcontentloaded",timeout:45000});await p.waitForTimeout(4500);await p.waitForFunction(()=>document.querySelectorAll('a[href*="/watch?v="]').length>0||/captcha|unusual traffic|not a bot/i.test(document.body?.innerText||""),{timeout:12000}).catch(()=>{});for(const label of ["Accept all","Reject all","I agree","Accept"]) {const b=p.getByRole("button",{name:new RegExp("^"+label+"$","i")}).first();if(await b.isVisible().catch(()=>false)){await b.click({timeout:2500}).catch(()=>{});await p.waitForTimeout(1000);break;}}const selectors=['ytd-video-renderer a#video-title','a#video-title[href*="/watch"]','a[href*="/watch?v="]'];let link=null;for(const selector of selectors){const candidate=p.locator(selector).first();if(await candidate.isVisible().catch(()=>false)){link=candidate;break;}}if(!link){const body=(await p.locator("body").innerText().catch(()=>"")).slice(0,1800);const blocked=/not a bot|unusual traffic|captcha|robot/i.test(body);return{content:[{type:"text",text:JSON.stringify({status:blocked?"youtube_blocked_or_verification":"no_video_result",message:blocked?"YouTube displayed a bot-check or verification page. Open the search URL in a regular browser.":"No supported video link appeared; open the search URL directly.",searchUrl,pageTitle:await p.title(),visibleText:body})}]};}const title=(await link.getAttribute("title"))||(await link.innerText().catch(()=>""))||"YouTube video";const href=await link.getAttribute("href");if(href&&!href.startsWith("http"))await p.goto(new URL(href,"https://www.youtube.com").toString(),{waitUntil:"domcontentloaded",timeout:45000});else await link.click({timeout:10000});await p.waitForURL(/youtube\.com\/watch/,{timeout:12000}).catch(()=>{});return{content:[{type:"text",text:JSON.stringify({title,url:p.url(),searchUrl})}]};});
+ s.tool("browser_play_youtube","Search YouTube, open the first video, and return its clean title and URL.",{query:z.string().min(1)},async({query})=>{
+  const p=await getPage();
+  const searchUrl="https://www.youtube.com/results?search_query="+encodeURIComponent(query);
+  await p.goto(searchUrl,{waitUntil:"domcontentloaded",timeout:45000});
+  await p.waitForTimeout(4500);
+  await p.waitForFunction(()=>document.querySelectorAll('a[href*="/watch?v="]').length>0||/captcha|unusual traffic|not a bot/i.test(document.body?.innerText||""),{timeout:12000}).catch(()=>{});
+  for(const label of ["Accept all","Reject all","I agree","Accept"]){
+   const b=p.getByRole("button",{name:new RegExp("^"+label+"$","i")}).first();
+   if(await b.isVisible().catch(()=>false)){await b.click({timeout:2500}).catch(()=>{});await p.waitForTimeout(1000);break;}
+  }
+  const selectors=['ytd-video-renderer a#video-title','a#video-title[href*="/watch"]','a[href*="/watch?v="]'];
+  let link=null;
+  for(const selector of selectors){const candidate=p.locator(selector).first();if(await candidate.isVisible().catch(()=>false)){link=candidate;break;}}
+  if(!link){
+   const body=(await p.locator("body").innerText().catch(()=>"")).slice(0,1800);
+   const blocked=/not a bot|unusual traffic|captcha|robot/i.test(body);
+   return{content:[{type:"text",text:JSON.stringify({status:blocked?"youtube_blocked_or_verification":"no_video_result",message:blocked?"YouTube displayed a bot-check or verification page. Open the search URL in a regular browser.":"No supported video link appeared; open the search URL directly.",searchUrl,pageTitle:await p.title(),visibleText:body})}]};
+  }
+  const title=(await link.getAttribute("title"))||(await link.innerText().catch(()=>""))||"YouTube video";
+  const rawHref=await link.getAttribute("href");
+  const cleanUrl=cleanYouTubeUrl(rawHref);
+  await link.click({timeout:10000}).catch(()=>{});
+  await p.waitForURL(/youtube\.com\/watch/,{timeout:12000}).catch(()=>{});
+  return{content:[{type:"text",text:JSON.stringify({title,url:cleanUrl||cleanYouTubeUrl(p.url()),searchUrl})}]};
+ });
  return s;
 }
 app.get("/health",(_,res)=>res.status(200).type("text/plain").send("ok"));
