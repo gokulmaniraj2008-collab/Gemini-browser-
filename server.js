@@ -25,7 +25,16 @@ async function requireOAuth(req,res,next){
  const token=/^Bearer\s+(.+)$/i.exec(req.headers.authorization||"")?.[1]; if(!token)return unauthorized(res);
  try{const {payload}=await jwtVerify(token,JWKS,{issuer:AUTH_BASE,audience:"authenticated"});if(!payload.sub)return unauthorized(res);req.auth={userId:payload.sub,claims:payload};next();}catch{return unauthorized(res);}
 }
-async function withPreview(p,message){const b=await p.screenshot({type:"jpeg",quality:55});return{content:[{type:"text",text:message},{type:"image",data:b.toString("base64"),mimeType:"image/jpeg"}]};}
+async function withPreview(p,message){
+ const pageUrl=p.url();
+ const pageTitle=await p.title().catch(()=>"");
+ try{
+  const b=await p.screenshot({type:"jpeg",quality:55,timeout:5000,animations:"disabled"});
+  return{content:[{type:"text",text:JSON.stringify({message,url:pageUrl,title:pageTitle,screenshot:"captured"})},{type:"image",data:b.toString("base64"),mimeType:"image/jpeg"}]};
+ }catch(error){
+  return{content:[{type:"text",text:JSON.stringify({message,url:pageUrl,title:pageTitle,screenshot:"unavailable",screenshotError:error.message})}]};
+ }
+}
 async function getPage(userId="live"){
  if(!browser||!browser.isConnected()){browser=await chromium.launch({headless:true,args:["--no-sandbox","--disable-setuid-sandbox","--disable-dev-shm-usage"]});}
  let context=browserContexts.get(userId);
