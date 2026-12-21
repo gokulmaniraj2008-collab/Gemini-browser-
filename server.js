@@ -122,7 +122,7 @@ app.post("/live/scroll",async(req,res)=>{
 });
 
 app.get("/live",(_,res)=>{
- res.type("html").send(\`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Gemini Browser Live</title>
+ res.type("html").send(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Gemini Browser Live</title>
  <style>*{box-sizing:border-box}body{margin:0;background:#111;color:#fff;font:14px system-ui;text-align:center}.controls{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;padding:8px;background:#1b1b1b;border-bottom:1px solid #333;position:sticky;top:0;z-index:10}input{flex:1 1 220px;max-width:360px;padding:8px 10px;border-radius:6px;border:1px solid #444;background:#0f0f0f;color:#fff;font-size:14px}button{padding:8px 11px;border-radius:6px;border:1px solid #444;background:#272727;color:#fff;cursor:pointer}.bar{padding:7px;font-size:12px;color:#aaa}.stage{position:relative;display:inline-block;max-width:100%}img{display:block;max-width:100%;height:auto;border:1px solid #333;cursor:crosshair}.dot{position:absolute;width:14px;height:14px;margin:-7px;border-radius:50%;border:2px solid #4ade80;pointer-events:none;animation:pop .45s ease-out forwards}@keyframes pop{to{transform:scale(2.2);opacity:0}}</style></head><body>
  <div class="controls"><input id="textInput" type="text" placeholder="Type into active browser field…"><button id="typeBtn">Type</button><button id="typeEnterBtn">Type + Enter</button><button id="enterBtn">Enter</button><button id="scrollUpBtn">↑ Up</button><button id="scrollDownBtn">↓ Down</button></div>
  <div class="bar" id="status">Live Preview — click a field first, then type · refreshes every 1.5s</div><div class="stage" id="stage"><img id="screen" src="/live/frame.jpg" alt="Browser View"></div>
@@ -134,7 +134,7 @@ app.get("/live",(_,res)=>{
  img.addEventListener("click",e=>{if(!img.naturalWidth||!img.naturalHeight)return;const rect=img.getBoundingClientRect(),x=(e.clientX-rect.left)*(img.naturalWidth/rect.width),y=(e.clientY-rect.top)*(img.naturalHeight/rect.height);const dot=document.createElement("div");dot.className="dot";dot.style.left=(e.clientX-rect.left)+"px";dot.style.top=(e.clientY-rect.top)+"px";stage.appendChild(dot);setTimeout(()=>dot.remove(),450);sendAction("/live/click",{x,y},"Clicked ("+Math.round(x)+", "+Math.round(y)+")");});
  async function handleType(pressEnter){const value=textInput.value;if(!value)return;await sendAction("/live/type",{text:value,pressEnter},pressEnter?"Typed and pressed Enter":"Typed text");textInput.value="";}
  document.getElementById("typeBtn").onclick=()=>handleType(false);document.getElementById("typeEnterBtn").onclick=()=>handleType(true);document.getElementById("enterBtn").onclick=()=>sendAction("/live/key",{key:"Enter"},"Pressed Enter");document.getElementById("scrollUpBtn").onclick=()=>sendAction("/live/scroll",{deltaY:-500},"Scrolled up");document.getElementById("scrollDownBtn").onclick=()=>sendAction("/live/scroll",{deltaY:500},"Scrolled down");textInput.addEventListener("keydown",e=>{if(e.key==="Enter")handleType(true);});
- </script></body></html>\`);
+ </script></body></html>`);
 });
 
 app.get("/health",(_,res)=>res.status(200).type("text/plain").send("ok"));
