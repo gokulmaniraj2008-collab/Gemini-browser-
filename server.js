@@ -1,7 +1,7 @@
 import express from "express";
 import cors from "cors";
 import { chromium } from "playwright";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -18,12 +18,23 @@ const AUTH_BASE=SUPABASE_URL?SUPABASE_URL+"/auth/v1":"";
 const MCP_RESOURCE=process.env.MCP_RESOURCE_URL||"https://gemini-browser-mcp.onrender.com/mcp";
 const JWKS=AUTH_BASE?createRemoteJWKSet(new URL(AUTH_BASE+"/.well-known/jwks.json")):null;
 const sessions=new Map(); let browser; const browserContexts=new Map(); const activePages=new Map(); const controlModes=new Map();
+const profileTokens=new Map(), profileLoaded=new Set(), profileSaveTimers=new Map();
+const SUPABASE_SERVICE_ROLE_KEY=process.env.SUPABASE_SERVICE_ROLE_KEY||"";
+const PROFILE_ENCRYPTION_KEY=process.env.BROWSER_STATE_ENCRYPTION_KEY||"";
+function profileCryptoKey(){const key=Buffer.from(PROFILE_ENCRYPTION_KEY,"base64");if(key.length!==32)throw new Error("BROWSER_STATE_ENCRYPTION_KEY must be a base64-encoded 32-byte key.");return key;}
+function encryptProfile(value){const iv=randomBytes(12),cipher=createCipheriv("aes-256-gcm",profileCryptoKey(),iv);const encrypted=Buffer.concat([cipher.update(JSON.stringify(value),"utf8"),cipher.final()]);return [iv.toString("base64"),cipher.getAuthTag().toString("base64"),encrypted.toString("base64")].join(".");}
+function decryptProfile(value){const [iv,tag,data]=String(value).split(".");if(!iv||!tag||!data)throw new Error("Stored browser profile has an invalid format.");const decipher=createDecipheriv("aes-256-gcm",profileCryptoKey(),Buffer.from(iv,"base64"));decipher.setAuthTag(Buffer.from(tag,"base64"));return JSON.parse(Buffer.concat([decipher.update(Buffer.from(data,"base64")),decipher.final()]).toString("utf8"));}
+function profileStoreReady(){return Boolean(SUPABASE_URL&&SUPABASE_SERVICE_ROLE_KEY&&PROFILE_ENCRYPTION_KEY);}
+async function loadProfileState(userId){if(!profileStoreReady())return undefined;const response=await fetch(SUPABASE_URL+"/rest/v1/gemini_browser_profiles?user_id=eq."+encodeURIComponent(userId)+"&select=encrypted_state",{headers:{apikey:SUPABASE_SERVICE_ROLE_KEY,Authorization:"Bearer "+SUPABASE_SERVICE_ROLE_KEY}});if(!response.ok)throw new Error("Could not load saved browser profile ("+response.status+").");const rows=await response.json();if(!rows.length)return undefined;return decryptProfile(rows[0].encrypted_state);}
+async function saveProfileState(userId,context){if(!profileStoreReady()||!profileTokens.has(userId)||!context||context.browser()?.isConnected()!==true)return;const encrypted_state=encryptProfile(await context.storageState());const response=await fetch(SUPABASE_URL+"/rest/v1/gemini_browser_profiles?on_conflict=user_id",{method:"POST",headers:{apikey:SUPABASE_SERVICE_ROLE_KEY,Authorization:"Bearer "+SUPABASE_SERVICE_ROLE_KEY,"Content-Type":"application/json",Prefer:"resolution=merge-duplicates,return=minimal"},body:JSON.stringify({user_id:userId,encrypted_state,updated_at:new Date().toISOString()})});if(!response.ok)throw new Error("Could not save browser profile ("+response.status+").");}
+function scheduleProfileSave(userId,context){if(!profileStoreReady())return;const previous=profileSaveTimers.get(userId);if(previous)clearTimeout(previous);profileSaveTimers.set(userId,setTimeout(()=>{profileSaveTimers.delete(userId);saveProfileState(userId,context).catch(error=>console.error("Browser profile save failed:",error.message));},1800));}
+function watchProfilePages(userId,context){const attach=page=>{page.on("framenavigated",()=>scheduleProfileSave(userId,context));page.on("close",()=>scheduleProfileSave(userId,context));};for(const page of context.pages())attach(page);context.on("page",attach);}
 const configured=()=>Boolean(SUPABASE_URL&&SUPABASE_PUBLISHABLE_KEY&&JWKS);
 function unauthorized(res){res.set("WWW-Authenticate",'Bearer resource_metadata="https://gemini-browser-mcp.onrender.com/.well-known/oauth-protected-resource/mcp", scope="openid"');return res.status(401).json({error:"invalid_token",error_description:"A valid Supabase OAuth access token is required."});}
 async function requireOAuth(req,res,next){
  if(!configured())return res.status(503).json({error:"Set SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY"});
  const token=/^Bearer\s+(.+)$/i.exec(req.headers.authorization||"")?.[1]; if(!token)return unauthorized(res);
- try{const {payload}=await jwtVerify(token,JWKS,{issuer:AUTH_BASE,audience:"authenticated"});if(!payload.sub)return unauthorized(res);req.auth={userId:payload.sub,claims:payload};next();}catch{return unauthorized(res);}
+ try{const {payload}=await jwtVerify(token,JWKS,{issuer:AUTH_BASE,audience:"authenticated"});if(!payload.sub)return unauthorized(res);req.auth={userId:payload.sub,claims:payload};profileTokens.set(payload.sub,token);next();}catch{return unauthorized(res);}
 }
 async function withPreview(p,message){
  const pageUrl=p.url();
@@ -235,4 +246,4 @@ const {data:{session}}=await supabase.auth.getSession();if(session&&id)await det
 app.post("/mcp",requireOAuth,async(req,res)=>{const id=req.headers["mcp-session-id"];let transport,server;if(id&&sessions.has(id))({transport,server}=sessions.get(id));else if(!id&&isInitializeRequest(req.body)){server=makeServer(req.auth.userId);transport=new StreamableHTTPServerTransport({sessionIdGenerator:()=>randomUUID(),onsessioninitialized:id=>sessions.set(id,{transport,server})});transport.onclose=()=>{const id=transport.sessionId;if(id)sessions.delete(id);};await server.connect(transport);}else return res.status(400).json({error:"Missing or invalid MCP session"});await transport.handleRequest(req,res,req.body);});
 for(const method of ["get","delete"])app[method]("/mcp",requireOAuth,async(req,res)=>{const s=sessions.get(req.headers["mcp-session-id"]);if(!s)return res.status(400).send("Unknown MCP session");await s.transport.handleRequest(req,res);});
 app.listen(PORT,"0.0.0.0",()=>console.log("Gemini Browser MCP OAuth server listening on "+PORT));
-process.on("SIGTERM",async()=>{try{for(const c of browserContexts.values())await c.close();browserContexts.clear();await browser?.close();}catch{}process.exit(0);});
+process.on("SIGTERM",async()=>{try{for(const [userId,context] of browserContexts)await saveProfileState(userId,context).catch(error=>console.error("Final browser profile save failed:",error.message));for(const c of browserContexts.values())await c.close();browserContexts.clear();await browser?.close();}catch{}process.exit(0);});
