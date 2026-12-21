@@ -77,6 +77,42 @@ function makeServer(){
  });
  return s;
 }
+
+app.get("/live/frame.jpg",async(_,res)=>{
+ try{const p=await getPage();const buf=await p.screenshot({type:"jpeg",quality:60});res.set("Content-Type","image/jpeg").set("Cache-Control","no-store").send(buf);}
+ catch(err){res.status(503).type("text/plain").send("Browser not ready: "+err.message);}
+});
+app.post("/live/click",async(req,res)=>{
+ try{
+  if(!process.env.LIVE_CONTROL_TOKEN)return res.status(503).json({ok:false,error:"Set LIVE_CONTROL_TOKEN in Render environment before enabling remote clicks."});
+  if((req.get("x-live-control-token")||"")!==process.env.LIVE_CONTROL_TOKEN)return res.status(401).json({ok:false,error:"Unauthorized"});
+  const {x,y}=req.body??{};
+  if(typeof x!=="number"||typeof y!=="number"||!Number.isFinite(x)||!Number.isFinite(y))return res.status(400).json({ok:false,error:"Invalid x/y coordinates"});
+  const p=await getPage(),viewport=p.viewportSize();
+  if(!viewport||x<0||y<0||x>=viewport.width||y>=viewport.height)return res.status(400).json({ok:false,error:"Coordinates outside browser viewport",viewport});
+  await p.mouse.click(Math.round(x),Math.round(y));res.json({ok:true,x:Math.round(x),y:Math.round(y)});
+ }catch(err){res.status(500).json({ok:false,error:err.message});}
+});
+app.get("/live",(_,res)=>{
+ res.type("html").send(\`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Gemini Browser Live</title>
+ <style>*{box-sizing:border-box}body{margin:0;background:#111;color:#fff;font:14px system-ui;text-align:center}.bar{padding:10px;color:#ccc;position:sticky;top:0;background:#181818;z-index:2}.stage{position:relative;display:inline-block;max-width:100%;margin:8px auto}img{display:block;max-width:100%;height:auto;border:1px solid #333;cursor:crosshair}.dot{position:absolute;width:14px;height:14px;margin:-7px;border-radius:50%;border:2px solid #4ade80;pointer-events:none;animation:pop .45s ease-out forwards}@keyframes pop{to{transform:scale(2.2);opacity:0}}</style>
+ </head><body><div class="bar" id="status">Live Preview — click to interact · refreshes every 1.5s</div><div class="stage" id="stage"><img id="screen" src="/live/frame.jpg" alt="Browser View"></div>
+ <script>
+ const img=document.getElementById("screen"),stage=document.getElementById("stage"),status=document.getElementById("status");
+ const token=sessionStorage.getItem("liveControlToken")||prompt("Live control token (set LIVE_CONTROL_TOKEN in Render):")||"";
+ if(token)sessionStorage.setItem("liveControlToken",token);
+ function refreshFrame(){img.src="/live/frame.jpg?t="+Date.now();}setInterval(refreshFrame,1500);
+ img.addEventListener("click",async e=>{
+  if(!img.naturalWidth||!img.naturalHeight)return;const rect=img.getBoundingClientRect();
+  const x=(e.clientX-rect.left)*(img.naturalWidth/rect.width),y=(e.clientY-rect.top)*(img.naturalHeight/rect.height);
+  const dot=document.createElement("div");dot.className="dot";dot.style.left=(e.clientX-rect.left)+"px";dot.style.top=(e.clientY-rect.top)+"px";stage.appendChild(dot);setTimeout(()=>dot.remove(),450);
+  status.textContent="Clicking ("+Math.round(x)+", "+Math.round(y)+")…";
+  try{const r=await fetch("/live/click",{method:"POST",headers:{"Content-Type":"application/json","X-Live-Control-Token":token},body:JSON.stringify({x,y})});const data=await r.json();if(!r.ok)throw new Error(data.error||"Click failed");status.textContent="Clicked ("+data.x+", "+data.y+")";setTimeout(refreshFrame,200);}
+  catch(err){status.textContent=err.message;}
+ });
+ </script></body></html>\`);
+});
+
 app.get("/health",(_,res)=>res.status(200).type("text/plain").send("ok"));
 function metadata(res){if(!configured())return res.status(503).json({error:"OAuth not configured"});return res.json({resource:MCP_RESOURCE,authorization_servers:[AUTH_BASE],bearer_methods_supported:["header"],scopes_supported:["openid","email","profile"]});}
 app.get("/.well-known/oauth-protected-resource",(_,res)=>metadata(res));
